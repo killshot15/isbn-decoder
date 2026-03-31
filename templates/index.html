@@ -168,6 +168,68 @@
     color: #e8f0e0;
   }
 
+  .from-isbn10-note {
+    display: none;
+    font-family: 'IBM Plex Sans', sans-serif;
+    font-size: 0.75rem;
+    color: #93c5fd;
+    margin-top: 0.35rem;
+  }
+  .from-isbn10-note.visible { display: block; }
+
+  .split-note {
+    font-family: 'IBM Plex Sans', sans-serif;
+    font-size: 0.7rem;
+    color: var(--text-dim);
+    line-height: 1.45;
+    margin: 0.5rem 0 0.25rem;
+    padding: 0.5rem 0.65rem;
+    background: var(--bg);
+    border: 1px dashed var(--border2);
+    border-radius: 3px;
+  }
+
+  .book-card {
+    display: none;
+    margin-top: 1rem;
+    padding: 1rem;
+    background: var(--bg);
+    border: 1px solid var(--border2);
+    border-radius: 3px;
+    gap: 1rem;
+    align-items: flex-start;
+  }
+  .book-card.visible {
+    display: flex;
+    flex-direction: row;
+  }
+  .book-card img {
+    max-width: 96px;
+    height: auto;
+    border-radius: 3px;
+    border: 1px solid var(--border2);
+  }
+  .book-meta { flex: 1; min-width: 0; }
+  .book-meta .book-title {
+    font-size: 0.95rem;
+    font-weight: 600;
+    color: #e8f0e0;
+    margin-bottom: 0.35rem;
+  }
+  .book-meta .book-authors,
+  .book-meta .book-date {
+    font-family: 'IBM Plex Sans', sans-serif;
+    font-size: 0.75rem;
+    color: var(--text-dim);
+    margin-bottom: 0.2rem;
+  }
+  .book-meta a {
+    font-size: 0.7rem;
+    color: var(--accent);
+    text-decoration: none;
+  }
+  .book-meta a:hover { text-decoration: underline; }
+
   /* Segment visualizer */
   .segments {
     display: flex;
@@ -318,17 +380,17 @@
   <header>
     <div class="tag">DBMS Lab · PostgreSQL</div>
     <h1>ISBN<span>-13</span> Decoder</h1>
-    <p>Decodes country, language group &amp; structure from an ISBN-13 barcode.</p>
+    <p>Decodes country, language group &amp; structure from ISBN-13 (or ISBN-10). Registration-group lookup uses PostgreSQL; optional book metadata from Open Library.</p>
   </header>
 
   <!-- Input -->
   <div class="card">
     <div class="input-row">
-      <input id="isbn-input" type="text" maxlength="17"
-             placeholder="978-3-16-148410-0" autocomplete="off" spellcheck="false" />
+      <input id="isbn-input" type="text" maxlength="32"
+             placeholder="978-3-16-148410-0 or 0-306-40615-2" autocomplete="off" spellcheck="false" />
       <button id="decode-btn">Decode →</button>
     </div>
-    <div class="hint">Enter ISBN-13 with or without hyphens, e.g. <code>9780306406157</code></div>
+    <div class="hint">ISBN-13 or ISBN-10, hyphens optional — e.g. <code>9780306406157</code> or <code>0306406152</code></div>
     <div id="error-msg"></div>
   </div>
 
@@ -338,6 +400,8 @@
       <span class="badge" id="valid-badge">—</span>
       <span class="isbn-display" id="isbn-formatted">—</span>
     </div>
+    <p class="from-isbn10-note" id="from-isbn10-note">Normalized from ISBN-10 to ISBN-13 (<code>978…</code> prefix).</p>
+    <p class="split-note" id="split-note"></p>
 
     <!-- Segment bar -->
     <div class="segments" id="segments">
@@ -353,17 +417,27 @@
       <div class="seg-sep">–</div>
       <div class="seg registrant">
         <span class="seg-val" id="seg-registrant">—</span>
-        <span class="seg-label">Registrant</span>
+        <span class="seg-label">Registrant (demo split)</span>
       </div>
       <div class="seg-sep">–</div>
       <div class="seg publication">
         <span class="seg-val" id="seg-publication">—</span>
-        <span class="seg-label">Publication</span>
+        <span class="seg-label">Publication (demo split)</span>
       </div>
       <div class="seg-sep">–</div>
       <div class="seg check">
         <span class="seg-val" id="seg-check">—</span>
         <span class="seg-label">Check</span>
+      </div>
+    </div>
+
+    <div class="book-card" id="book-card">
+      <img id="book-cover" alt="" />
+      <div class="book-meta">
+        <div class="book-title" id="book-title"></div>
+        <div class="book-authors" id="book-authors"></div>
+        <div class="book-date" id="book-date"></div>
+        <a id="book-link" href="#" target="_blank" rel="noopener">Open Library →</a>
       </div>
     </div>
 
@@ -460,6 +534,40 @@ async function decode() {
 
     // Formatted ISBN
     document.getElementById('isbn-formatted').textContent = data.isbn;
+
+    const from10 = document.getElementById('from-isbn10-note');
+    if (data.from_isbn10) {
+      from10.classList.add('visible');
+    } else {
+      from10.classList.remove('visible');
+    }
+
+    const splitNote = document.getElementById('split-note');
+    splitNote.textContent = data.registrant_split_note || '';
+
+    const bookCard = document.getElementById('book-card');
+    const book = data.book;
+    if (book && book.title) {
+      bookCard.classList.add('visible');
+      const cover = document.getElementById('book-cover');
+      if (book.cover_url) {
+        cover.src = book.cover_url;
+        cover.style.display = '';
+      } else {
+        cover.removeAttribute('src');
+        cover.style.display = 'none';
+      }
+      document.getElementById('book-title').textContent = book.title;
+      const auth = (book.authors || []).join(', ');
+      document.getElementById('book-authors').textContent = auth ? auth : '';
+      document.getElementById('book-date').textContent = book.publish_date
+        ? ('Published: ' + book.publish_date) : '';
+      const link = document.getElementById('book-link');
+      link.href = book.url || ('https://openlibrary.org/isbn/' + encodeURIComponent(data.isbn));
+      link.style.display = '';
+    } else {
+      bookCard.classList.remove('visible');
+    }
 
     // Segments
     document.getElementById('seg-prefix').textContent      = data.prefix      || '—';

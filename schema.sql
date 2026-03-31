@@ -29,6 +29,9 @@ CREATE TABLE IF NOT EXISTS decode_history (
     decoded_at       TIMESTAMP NOT NULL DEFAULT NOW()
 );
 
+-- Speed up history listing (ORDER BY decoded_at DESC)
+CREATE INDEX IF NOT EXISTS idx_decode_history_decoded_at ON decode_history (decoded_at DESC);
+
 -- ── Seed: Prefixes ──────────────────────────────────────────────────────────
 INSERT INTO isbn_prefix (prefix, description) VALUES
     ('978', 'Bookland EAN – original ISBN space'),

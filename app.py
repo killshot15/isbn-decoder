@@ -2,7 +2,9 @@ from flask import Flask, render_template, request, jsonify
 import psycopg2
 import psycopg2.extras
 import os
-import re
+
+from isbn_utils import normalize_to_isbn13, strip_isbn, validate_isbn13
+from open_library import fetch_open_library
 
 app = Flask(__name__)
 
@@ -14,32 +16,20 @@ DB_CONFIG = {
     "port":     os.getenv("DB_PORT",     "5432"),
 }
 
+
 def get_conn():
     return psycopg2.connect(**DB_CONFIG)
 
-# ── ISBN-13 helpers ──────────────────────────────────────────────────────────
-
-def strip_isbn(raw: str) -> str:
-    return re.sub(r"[\s\-]", "", raw.strip())
-
-def validate_isbn13(isbn: str) -> bool:
-    if len(isbn) != 13 or not isbn.isdigit():
-        return False
-    total = sum(
-        int(d) * (1 if i % 2 == 0 else 3)
-        for i, d in enumerate(isbn[:12])
-    )
-    check = (10 - (total % 10)) % 10
-    return check == int(isbn[12])
 
 def parse_isbn13(isbn: str) -> dict:
     """
     Split ISBN-13 into its structural parts.
     Returns prefix, group_code, registrant, publication, check_digit.
     Group code matching tries 1-digit → 2-digit → 3-digit.
+    Registrant/publication use a demo 50/50 split (not agency ranges).
     """
-    prefix     = isbn[:3]
-    remainder  = isbn[3:12]   # 9 digits before check
+    prefix = isbn[:3]
+    remainder = isbn[3:12]
     check_digit = isbn[12]
 
     conn = get_conn()
@@ -48,7 +38,6 @@ def parse_isbn13(isbn: str) -> dict:
             group_row = None
             group_len = 0
 
-            # Try 1, 2, then 3 digit group codes
             for length in (1, 2, 3):
                 candidate = remainder[:length]
                 cur.execute(
@@ -75,22 +64,22 @@ def parse_isbn13(isbn: str) -> dict:
                 }
 
             after_group = remainder[group_len:]
-            # Registrant is roughly the first half of what remains; publication the rest
             split = max(1, len(after_group) // 2)
-            registrant  = after_group[:split]
+            registrant = after_group[:split]
             publication = after_group[split:]
 
             return {
-                "prefix":        prefix,
-                "group_code":    group_row["group_code"],
-                "registrant":    registrant,
-                "publication":   publication,
-                "check_digit":   check_digit,
+                "prefix": prefix,
+                "group_code": group_row["group_code"],
+                "registrant": registrant,
+                "publication": publication,
+                "check_digit": check_digit,
                 "country_region": group_row["country_region"],
-                "language":      group_row["language"],
+                "language": group_row["language"],
             }
     finally:
         conn.close()
+
 
 def log_decode(isbn: str, parsed: dict, valid: bool):
     conn = get_conn()
@@ -119,6 +108,7 @@ def log_decode(isbn: str, parsed: dict, valid: bool):
     finally:
         conn.close()
 
+
 def get_history(limit=15):
     conn = get_conn()
     try:
@@ -138,44 +128,89 @@ def get_history(limit=15):
     finally:
         conn.close()
 
-# ── Routes ───────────────────────────────────────────────────────────────────
+
+def _open_library_enabled() -> bool:
+    return os.getenv("OPEN_LIBRARY", "1").lower() not in ("0", "false", "no")
+
+
+def run_decode(raw: str):
+    """
+    Normalize input, parse, optional Open Library fetch.
+    Returns (response_dict, error_message, http_status).
+    error_message None => success; response_dict always complete on success.
+    """
+    isbn, err = normalize_to_isbn13(raw)
+    if err:
+        return None, err, 400
+
+    valid = validate_isbn13(isbn)
+    parsed = parse_isbn13(isbn)
+
+    book = None
+    if _open_library_enabled():
+        book = fetch_open_library(isbn)
+
+    raw_stripped = strip_isbn(raw)
+    from_isbn10 = len(raw_stripped) == 10
+
+    return {
+        "isbn": isbn,
+        "from_isbn10": from_isbn10,
+        "is_valid": valid,
+        "registrant_split_note": (
+            "Demo split: registrant/publication are a rough 50/50 partition "
+            "for display, not official ISBN agency ranges."
+        ),
+        "prefix": parsed["prefix"],
+        "group_code": parsed["group_code"],
+        "registrant": parsed["registrant"],
+        "publication": parsed["publication"],
+        "check_digit": parsed["check_digit"],
+        "country_region": parsed["country_region"],
+        "language": parsed["language"],
+        "book": book,
+    }, None, 200
+
 
 @app.route("/")
 def index():
     history = get_history()
     return render_template("index.html", history=history)
 
+
 @app.route("/decode", methods=["POST"])
 def decode():
-    data  = request.get_json(silent=True) or {}
-    raw   = data.get("isbn", "").strip()
-    isbn  = strip_isbn(raw)
-
-    if not isbn:
+    data = request.get_json(silent=True) or {}
+    raw = data.get("isbn", "").strip()
+    if not raw.strip():
         return jsonify({"error": "No ISBN provided."}), 400
 
-    if len(isbn) != 13:
-        return jsonify({"error": f"Expected 13 digits, got {len(isbn)}."}), 400
+    payload, err, status = run_decode(raw)
+    if err:
+        return jsonify({"error": err}), status
 
-    if not isbn.isdigit():
-        return jsonify({"error": "ISBN must contain digits only (hyphens/spaces are ok)."}), 400
+    log_decode(raw, payload, payload["is_valid"])
+    payload["history"] = get_history()
+    return jsonify(payload)
 
-    valid  = validate_isbn13(isbn)
-    parsed = parse_isbn13(isbn)
-    log_decode(raw, parsed, valid)
 
-    return jsonify({
-        "isbn":          isbn,
-        "is_valid":      valid,
-        "prefix":        parsed["prefix"],
-        "group_code":    parsed["group_code"],
-        "registrant":    parsed["registrant"],
-        "publication":   parsed["publication"],
-        "check_digit":   parsed["check_digit"],
-        "country_region": parsed["country_region"],
-        "language":      parsed["language"],
-        "history":       get_history(),
-    })
+@app.route("/api/decode", methods=["GET"])
+def api_decode_get():
+    raw = (request.args.get("isbn") or "").strip()
+    if not raw:
+        return jsonify({"error": "Missing isbn query parameter."}), 400
+
+    payload, err, status = run_decode(raw)
+    if err:
+        return jsonify({"error": err}), status
+
+    log_decode(raw, payload, payload["is_valid"])
+    payload["history"] = get_history()
+    return jsonify(payload)
+
 
 if __name__ == "__main__":
-    app.run(debug=True, port=5000)
+    host = os.getenv("APP_HOST", "127.0.0.1")
+    port = int(os.getenv("PORT", "5000"))
+    debug = os.getenv("FLASK_DEBUG", "0") == "1"
+    app.run(debug=debug, host=host, port=port)

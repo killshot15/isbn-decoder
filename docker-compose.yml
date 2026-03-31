@@ -1,0 +1,30 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: isbn_decoder
+    # Host 5433 avoids clashing with a local PostgreSQL on 5432.
+    # From inside Docker, `web` still uses db:5432.
+    ports:
+      - "5433:5432"
+    volumes:
+      - ./schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d isbn_decoder"]
+      interval: 3s
+      timeout: 3s
+      retries: 12
+
+  web:
+    build: .
+    ports:
+      - "5000:5000"
+    environment:
+      DB_HOST: db
+      DB_PASSWORD: postgres
+      OPEN_LIBRARY: "1"
+    depends_on:
+      db:
+        condition: service_healthy
